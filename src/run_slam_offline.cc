@@ -54,6 +54,8 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
               const std::string& depth_topic,
               const std::string& bag_storage_id,
               const double start_offset,
+              const double duration,
+              const unsigned int frame_skip,
               const bool no_sleep,
               const std::string& viewer_string) {
     auto& SLAM = slam_ros->slam_;
@@ -141,6 +143,8 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
                                   metadata.starting_time.time_since_epoch())
                                   .count();
     const auto starting_time = bag_start_ns + static_cast<int64_t>(start_offset * 1e9);
+    const bool has_end_time = (duration > 0.0);
+    const int64_t end_time = has_end_time ? (starting_time + static_cast<int64_t>(duration * 1e9)) : 0;
 
     const auto setup_type = slam_ros->slam_->get_camera()->setup_type_;
     if (setup_type == stella_vslam::camera::setup_type_t::Monocular) {
@@ -157,15 +161,27 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
         reader.seek(starting_time);
     }
 
+    const unsigned int effective_skip = std::max(1u, frame_skip);
+    uint64_t raw_frames = 0;
+
     rclcpp::Serialization<sensor_msgs::msg::Image> serialization;
     std::queue<std::shared_ptr<sensor_msgs::msg::Image>> que;
     double track_time;
     if (setup_type == stella_vslam::camera::setup_type_t::Monocular) {
         auto mono = std::static_pointer_cast<stella_vslam_ros::mono>(slam_ros);
+        bool reached_end = false;
         while (rclcpp::ok()) {
-            while (reader.has_next() && que.size() < 2) {
+            while (!reached_end && reader.has_next() && que.size() < 2) {
                 auto bag_message = reader.read_next();
+                if (has_end_time && bag_message->time_stamp > end_time) {
+                    reached_end = true;
+                    break;
+                }
                 if (bag_message->topic_name == camera_topic) {
+                    const uint64_t idx = raw_frames++;
+                    if (idx % effective_skip != 0) {
+                        continue;
+                    }
                     auto msg = std::make_shared<sensor_msgs::msg::Image>();
                     rclcpp::SerializedMessage serialized_msg(*bag_message->serialized_data);
                     serialization.deserialize_message(&serialized_msg, msg.get());
@@ -193,9 +209,14 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
     else if (setup_type == stella_vslam::camera::setup_type_t::Stereo) {
         auto stereo = std::static_pointer_cast<stella_vslam_ros::stereo>(slam_ros);
         std::queue<std::shared_ptr<sensor_msgs::msg::Image>> que_right;
+        bool reached_end = false;
         while (rclcpp::ok()) {
-            while (reader.has_next() && que.size() < 2) {
+            while (!reached_end && reader.has_next() && que.size() < 2) {
                 auto bag_message = reader.read_next();
+                if (has_end_time && bag_message->time_stamp > end_time) {
+                    reached_end = true;
+                    break;
+                }
                 if (bag_message->topic_name == left_topic) {
                     auto msg = std::make_shared<sensor_msgs::msg::Image>();
                     rclcpp::SerializedMessage serialized_msg(*bag_message->serialized_data);
@@ -234,9 +255,14 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
     else if (setup_type == stella_vslam::camera::setup_type_t::RGBD) {
         auto rgbd = std::static_pointer_cast<stella_vslam_ros::rgbd>(slam_ros);
         std::queue<std::shared_ptr<sensor_msgs::msg::Image>> que_depth;
+        bool reached_end = false;
         while (rclcpp::ok()) {
-            while (reader.has_next() && que.size() < 2) {
+            while (!reached_end && reader.has_next() && que.size() < 2) {
                 auto bag_message = reader.read_next();
+                if (has_end_time && bag_message->time_stamp > end_time) {
+                    reached_end = true;
+                    break;
+                }
                 if (bag_message->topic_name == color_topic) {
                     auto msg = std::make_shared<sensor_msgs::msg::Image>();
                     rclcpp::SerializedMessage serialized_msg(*bag_message->serialized_data);
@@ -344,6 +370,8 @@ int main(int argc, char* argv[]) {
     auto depth_topic = op.add<popl::Value<std::string>>("", "depth", "depth image topic name for RGBD", "camera/depth/image_raw");
     auto bag_storage_id = op.add<popl::Value<std::string>>("", "storage-id", "rosbag2 storage id (default: sqlite3)", "sqlite3");
     auto start_offset = op.add<popl::Value<double>>("", "start-offset", "start offset", 0.0);
+    auto duration = op.add<popl::Value<double>>("", "duration", "duration in seconds from start-offset (<0: full bag)", -1.0);
+    auto frame_skip = op.add<popl::Value<unsigned int>>("", "frame-skip", "process every N-th frame (monocular)", 1);
     auto vocab_file_path = op.add<popl::Value<std::string>>("v", "vocab", "vocabulary file path");
     auto setting_file_path = op.add<popl::Value<std::string>>("c", "config", "setting file path");
     auto mask_img_path = op.add<popl::Value<std::string>>("", "mask", "mask image path", "");
@@ -498,6 +526,8 @@ int main(int argc, char* argv[]) {
         depth_topic->value(),
         bag_storage_id->value(),
         start_offset->value(),
+        duration->value(),
+        frame_skip->value(),
         no_sleep->is_set(),
         viewer_string);
 
