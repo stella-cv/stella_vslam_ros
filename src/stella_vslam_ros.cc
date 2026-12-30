@@ -237,6 +237,7 @@ void mono::callback(sensor_msgs::msg::Image::UniquePtr msg_unique_ptr) {
 
     // track times in seconds
     track_times_.push_back(track_time);
+    last_frame_tracked_ = (cam_pose_wc != nullptr);
 
     if (cam_pose_wc) {
         publish_pose(*cam_pose_wc, msg->header.stamp);
@@ -261,6 +262,7 @@ void mono::callback(const sensor_msgs::msg::Image::ConstSharedPtr& msg) {
 
     // track times in seconds
     track_times_.push_back(track_time);
+    last_frame_tracked_ = (cam_pose_wc != nullptr);
 
     if (cam_pose_wc) {
         publish_pose(*cam_pose_wc, msg->header.stamp);
@@ -315,6 +317,7 @@ void stereo::callback(const sensor_msgs::msg::Image::ConstSharedPtr& left, const
 
     // track times in seconds
     track_times_.push_back(track_time);
+    last_frame_tracked_ = (cam_pose_wc != nullptr);
 
     if (cam_pose_wc) {
         publish_pose(*cam_pose_wc, left->header.stamp);
@@ -366,6 +369,7 @@ void rgbd::callback(const sensor_msgs::msg::Image::ConstSharedPtr& color, const 
 
     // track time in seconds
     track_times_.push_back(track_time);
+    last_frame_tracked_ = (cam_pose_wc != nullptr);
 
     if (cam_pose_wc) {
         publish_pose(*cam_pose_wc, color->header.stamp);

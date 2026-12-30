@@ -10,11 +10,13 @@
 
 #include <stella_vslam/system.h>
 #include <stella_vslam/config.h>
+#include <stella_vslam/publish/map_publisher.h>
 #include <stella_vslam/util/yaml.h>
 #include <stella_vslam_ros.h>
 
 #include <iostream>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <numeric>
 #include <queue>
@@ -56,6 +58,7 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
               const double start_offset,
               const double duration,
               const unsigned int frame_skip,
+              const unsigned int progress_interval,
               const bool no_sleep,
               const std::string& viewer_string) {
     auto& SLAM = slam_ros->slam_;
@@ -142,9 +145,15 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
     const auto bag_start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                   metadata.starting_time.time_since_epoch())
                                   .count();
+    const auto bag_duration_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     metadata.duration)
+                                     .count();
     const auto starting_time = bag_start_ns + static_cast<int64_t>(start_offset * 1e9);
     const bool has_end_time = (duration > 0.0);
     const int64_t end_time = has_end_time ? (starting_time + static_cast<int64_t>(duration * 1e9)) : 0;
+    const double target_duration_s = has_end_time
+                                         ? duration
+                                         : std::max(0.0, static_cast<double>(bag_duration_ns) * 1e-9 - start_offset);
 
     const auto setup_type = slam_ros->slam_->get_camera()->setup_type_;
     if (setup_type == stella_vslam::camera::setup_type_t::Monocular) {
@@ -162,7 +171,69 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
     }
 
     const unsigned int effective_skip = std::max(1u, frame_skip);
+    uint64_t processed_frames = 0;
     uint64_t raw_frames = 0;
+    bool has_ever_tracked = false;
+    uint64_t consecutive_lost_frames = 0;
+    double lost_start_stamp_s = 0.0;
+    double window_track_sum_ms = 0.0;
+    double window_track_max_ms = 0.0;
+    uint64_t window_frames = 0;
+
+    auto log_progress_if_needed = [&](const double msg_stamp_s, const double elapsed_track_s) {
+        if (progress_interval == 0) {
+            return;
+        }
+        const bool tracked = slam_ros->last_frame_tracked_;
+        if (tracked) {
+            has_ever_tracked = true;
+            consecutive_lost_frames = 0;
+        }
+        else if (has_ever_tracked) {
+            if (consecutive_lost_frames == 0) {
+                lost_start_stamp_s = msg_stamp_s;
+            }
+            ++consecutive_lost_frames;
+        }
+        const double ms = elapsed_track_s * 1000.0;
+        window_track_sum_ms += ms;
+        if (ms > window_track_max_ms) {
+            window_track_max_ms = ms;
+        }
+        ++window_frames;
+        ++processed_frames;
+
+        if (processed_frames % progress_interval == 0) {
+            const double elapsed_bag_s = msg_stamp_s - static_cast<double>(starting_time) * 1e-9;
+            const double pct = (target_duration_s > 0.0) ? (100.0 * elapsed_bag_s / target_duration_s) : 0.0;
+            std::vector<std::shared_ptr<stella_vslam::data::keyframe>> kfs;
+            std::vector<std::shared_ptr<stella_vslam::data::landmark>> lms;
+            std::set<std::shared_ptr<stella_vslam::data::landmark>> local_lms;
+            const auto map_pub = SLAM->get_map_publisher();
+            const unsigned int num_kfs = map_pub ? map_pub->get_keyframes(kfs) : 0;
+            const unsigned int num_lms = map_pub ? map_pub->get_landmarks(lms, local_lms) : 0;
+            const double mean_ms = (window_frames > 0) ? (window_track_sum_ms / static_cast<double>(window_frames)) : 0.0;
+            std::string state_str;
+            if (!has_ever_tracked) {
+                state_str = "INIT";
+            }
+            else if (tracked) {
+                state_str = "TRACKING";
+            }
+            else {
+                const double lost_sec = std::max(0.0, msg_stamp_s - lost_start_stamp_s);
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "LOST(%.1fs/%luf)", lost_sec, static_cast<unsigned long>(consecutive_lost_frames));
+                state_str = buf;
+            }
+            spdlog::info("[PROGRESS] frames={} bag={:.1f}/{:.1f}s ({:.1f}%) state={} kfs={} lms={} recent_ms(mean={:.2f}, max={:.2f})",
+                         processed_frames, elapsed_bag_s, target_duration_s, pct, state_str,
+                         num_kfs, num_lms, mean_ms, window_track_max_ms);
+            window_track_sum_ms = 0.0;
+            window_track_max_ms = 0.0;
+            window_frames = 0;
+        }
+    };
 
     rclcpp::Serialization<sensor_msgs::msg::Image> serialization;
     std::queue<std::shared_ptr<sensor_msgs::msg::Image>> que;
@@ -195,6 +266,7 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
             mono->callback(que.front());
             const auto tp_2 = std::chrono::steady_clock::now();
             track_time = std::chrono::duration_cast<std::chrono::duration<double>>(tp_2 - tp_1).count();
+            log_progress_if_needed(rclcpp::Time(que.front()->header.stamp).seconds(), track_time);
 
             // wait until the timestamp of the next frame
             if (!no_sleep && que.size() == 2) {
@@ -241,6 +313,7 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
             }
             const auto tp_2 = std::chrono::steady_clock::now();
             track_time = std::chrono::duration_cast<std::chrono::duration<double>>(tp_2 - tp_1).count();
+            log_progress_if_needed(rclcpp::Time(que.front()->header.stamp).seconds(), track_time);
 
             // wait until the timestamp of the next frame
             if (!no_sleep && que.size() == 2) {
@@ -287,6 +360,7 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
             }
             const auto tp_2 = std::chrono::steady_clock::now();
             track_time = std::chrono::duration_cast<std::chrono::duration<double>>(tp_2 - tp_1).count();
+            log_progress_if_needed(rclcpp::Time(que.front()->header.stamp).seconds(), track_time);
 
             // wait until the timestamp of the next frame
             if (!no_sleep && que.size() == 2) {
@@ -372,6 +446,7 @@ int main(int argc, char* argv[]) {
     auto start_offset = op.add<popl::Value<double>>("", "start-offset", "start offset", 0.0);
     auto duration = op.add<popl::Value<double>>("", "duration", "duration in seconds from start-offset (<0: full bag)", -1.0);
     auto frame_skip = op.add<popl::Value<unsigned int>>("", "frame-skip", "process every N-th frame (monocular)", 1);
+    auto progress_interval = op.add<popl::Value<unsigned int>>("", "progress-interval", "log status every N processed frames (0: disabled)", 0);
     auto vocab_file_path = op.add<popl::Value<std::string>>("v", "vocab", "vocabulary file path");
     auto setting_file_path = op.add<popl::Value<std::string>>("c", "config", "setting file path");
     auto mask_img_path = op.add<popl::Value<std::string>>("", "mask", "mask image path", "");
@@ -528,6 +603,7 @@ int main(int argc, char* argv[]) {
         start_offset->value(),
         duration->value(),
         frame_skip->value(),
+        progress_interval->value(),
         no_sleep->is_set(),
         viewer_string);
 
