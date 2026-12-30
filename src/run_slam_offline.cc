@@ -40,6 +40,7 @@ namespace fs = ghc::filesystem;
 #include <rclcpp/serialized_message.hpp>
 #include <rosbag2_cpp/reader.hpp>
 #include <rosbag2_cpp/readers/sequential_reader.hpp>
+#include <rosbag2_storage/storage_filter.hpp>
 
 void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
               const std::shared_ptr<stella_vslam::config>& cfg,
@@ -136,15 +137,30 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
     rosbag2_cpp::Reader reader;
     reader.open(storage_options);
     auto metadata = reader.get_metadata();
-    auto starting_time = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                             metadata.starting_time.time_since_epoch())
-                             .count()
-                         + start_offset * 1e9;
-    reader.seek(starting_time);
+    const auto bag_start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  metadata.starting_time.time_since_epoch())
+                                  .count();
+    const auto starting_time = bag_start_ns + static_cast<int64_t>(start_offset * 1e9);
+
+    const auto setup_type = slam_ros->slam_->get_camera()->setup_type_;
+    if (setup_type == stella_vslam::camera::setup_type_t::Monocular) {
+        reader.set_filter(rosbag2_storage::StorageFilter{{camera_topic}});
+    }
+    else if (setup_type == stella_vslam::camera::setup_type_t::Stereo) {
+        reader.set_filter(rosbag2_storage::StorageFilter{{left_topic, right_topic}});
+    }
+    else if (setup_type == stella_vslam::camera::setup_type_t::RGBD) {
+        reader.set_filter(rosbag2_storage::StorageFilter{{color_topic, depth_topic}});
+    }
+
+    if (start_offset > 0.0) {
+        reader.seek(starting_time);
+    }
+
     rclcpp::Serialization<sensor_msgs::msg::Image> serialization;
     std::queue<std::shared_ptr<sensor_msgs::msg::Image>> que;
     double track_time;
-    if (slam_ros->slam_->get_camera()->setup_type_ == stella_vslam::camera::setup_type_t::Monocular) {
+    if (setup_type == stella_vslam::camera::setup_type_t::Monocular) {
         auto mono = std::static_pointer_cast<stella_vslam_ros::mono>(slam_ros);
         while (rclcpp::ok()) {
             while (reader.has_next() && que.size() < 2) {
@@ -174,7 +190,7 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
             que.pop();
         }
     }
-    else if (slam_ros->slam_->get_camera()->setup_type_ == stella_vslam::camera::setup_type_t::Stereo) {
+    else if (setup_type == stella_vslam::camera::setup_type_t::Stereo) {
         auto stereo = std::static_pointer_cast<stella_vslam_ros::stereo>(slam_ros);
         std::queue<std::shared_ptr<sensor_msgs::msg::Image>> que_right;
         while (rclcpp::ok()) {
@@ -215,7 +231,7 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
             que.pop();
         }
     }
-    else if (slam_ros->slam_->get_camera()->setup_type_ == stella_vslam::camera::setup_type_t::RGBD) {
+    else if (setup_type == stella_vslam::camera::setup_type_t::RGBD) {
         auto rgbd = std::static_pointer_cast<stella_vslam_ros::rgbd>(slam_ros);
         std::queue<std::shared_ptr<sensor_msgs::msg::Image>> que_depth;
         while (rclcpp::ok()) {
