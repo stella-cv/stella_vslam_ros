@@ -62,6 +62,7 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
               const double max_lost_sec,
               const unsigned int checkpoint_interval,
               const bool no_sleep,
+              const bool refine_at_end,
               const std::string& viewer_string) {
     auto& SLAM = slam_ros->slam_;
 
@@ -444,6 +445,20 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
         viewer_thread->join();
     }
 
+    // Wait for any in-flight loop closure / Global BA before shutting down
+    if (SLAM->mapping_module_is_enabled()) {
+        if (SLAM->is_loop_closure_running()) {
+            RCLCPP_INFO(slam_ros->node_->get_logger(), "Waiting for running loop closure / Global BA to finish...");
+            while (SLAM->is_loop_closure_running()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+        if (refine_at_end) {
+            RCLCPP_INFO(slam_ros->node_->get_logger(), "Running end-of-mapping map refinement (refine_map)...");
+            SLAM->refine_map();
+        }
+    }
+
     // shutdown the SLAM process
     SLAM->shutdown();
 
@@ -497,6 +512,7 @@ int main(int argc, char* argv[]) {
     auto progress_interval = op.add<popl::Value<unsigned int>>("", "progress-interval", "log status every N processed frames (0: disabled)", 0);
     auto max_lost_sec = op.add<popl::Value<double>>("", "max-lost-sec", "abort early if continuously lost for this many seconds (<=0: disabled)", -1.0);
     auto checkpoint_interval = op.add<popl::Value<unsigned int>>("", "checkpoint-interval", "save intermediate map checkpoint every N processed frames (0: disabled)", 0);
+    auto refine_at_end = op.add<popl::Switch>("", "refine-at-end", "run post-LC spatial map refinement (refine_map) once at end of mapping");
     auto vocab_file_path = op.add<popl::Value<std::string>>("v", "vocab", "vocabulary file path");
     auto setting_file_path = op.add<popl::Value<std::string>>("c", "config", "setting file path");
     auto mask_img_path = op.add<popl::Value<std::string>>("", "mask", "mask image path", "");
@@ -657,6 +673,7 @@ int main(int argc, char* argv[]) {
         max_lost_sec->value(),
         checkpoint_interval->value(),
         no_sleep->is_set(),
+        refine_at_end->is_set(),
         viewer_string);
 
 #ifdef USE_GOOGLE_PERFTOOLS
