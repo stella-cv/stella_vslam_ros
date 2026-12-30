@@ -59,6 +59,8 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
               const double duration,
               const unsigned int frame_skip,
               const unsigned int progress_interval,
+              const double max_lost_sec,
+              const unsigned int checkpoint_interval,
               const bool no_sleep,
               const std::string& viewer_string) {
     auto& SLAM = slam_ros->slam_;
@@ -179,11 +181,18 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
     double window_track_sum_ms = 0.0;
     double window_track_max_ms = 0.0;
     uint64_t window_frames = 0;
+    bool pending_checkpoint = false;
 
-    auto log_progress_if_needed = [&](const double msg_stamp_s, const double elapsed_track_s) {
-        if (progress_interval == 0) {
-            return;
-        }
+    std::string checkpoint_db_path;
+    if (checkpoint_interval > 0 && !map_db_path.empty()) {
+        const auto p = fs::path(map_db_path);
+        checkpoint_db_path = (p.parent_path() / (p.stem().string() + ".ckpt" + p.extension().string())).string();
+    }
+    else if (checkpoint_interval > 0 && map_db_path.empty()) {
+        spdlog::warn("--checkpoint-interval is set but --map-db-out is empty; checkpoints disabled");
+    }
+
+    auto on_frame_processed = [&](const double msg_stamp_s, const double elapsed_track_s) -> bool {
         const bool tracked = slam_ros->last_frame_tracked_;
         if (tracked) {
             has_ever_tracked = true;
@@ -203,8 +212,9 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
         ++window_frames;
         ++processed_frames;
 
-        if (processed_frames % progress_interval == 0) {
-            const double elapsed_bag_s = msg_stamp_s - static_cast<double>(starting_time) * 1e-9;
+        const double elapsed_bag_s = msg_stamp_s - static_cast<double>(starting_time) * 1e-9;
+
+        if (progress_interval > 0 && processed_frames % progress_interval == 0) {
             const double pct = (target_duration_s > 0.0) ? (100.0 * elapsed_bag_s / target_duration_s) : 0.0;
             std::vector<std::shared_ptr<stella_vslam::data::keyframe>> kfs;
             std::vector<std::shared_ptr<stella_vslam::data::landmark>> lms;
@@ -233,6 +243,38 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
             window_track_max_ms = 0.0;
             window_frames = 0;
         }
+
+        if (!checkpoint_db_path.empty() && processed_frames % checkpoint_interval == 0) {
+            pending_checkpoint = true;
+        }
+        if (pending_checkpoint && has_ever_tracked && tracked) {
+            const std::string tmp_path = checkpoint_db_path + ".tmp";
+            std::remove(tmp_path.c_str());
+            if (SLAM->save_map_database(tmp_path)) {
+                if (std::rename(tmp_path.c_str(), checkpoint_db_path.c_str()) == 0) {
+                    spdlog::info("[CHECKPOINT] saved {} at frames={} bag={:.1f}s",
+                                 checkpoint_db_path, processed_frames, elapsed_bag_s);
+                }
+                else {
+                    spdlog::warn("[CHECKPOINT] failed to rename {} -> {}", tmp_path, checkpoint_db_path);
+                }
+            }
+            else {
+                spdlog::warn("[CHECKPOINT] failed to save {}", tmp_path);
+                std::remove(tmp_path.c_str());
+            }
+            pending_checkpoint = false;
+        }
+
+        if (max_lost_sec > 0.0 && has_ever_tracked && !tracked) {
+            const double lost_sec = std::max(0.0, msg_stamp_s - lost_start_stamp_s);
+            if (lost_sec >= max_lost_sec) {
+                spdlog::warn("[EARLY_STOP] tracking lost continuously for {:.1f}s ({} frames) >= --max-lost-sec {:.1f}s; stopping early",
+                             lost_sec, consecutive_lost_frames, max_lost_sec);
+                return true;
+            }
+        }
+        return false;
     };
 
     rclcpp::Serialization<sensor_msgs::msg::Image> serialization;
@@ -266,7 +308,9 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
             mono->callback(que.front());
             const auto tp_2 = std::chrono::steady_clock::now();
             track_time = std::chrono::duration_cast<std::chrono::duration<double>>(tp_2 - tp_1).count();
-            log_progress_if_needed(rclcpp::Time(que.front()->header.stamp).seconds(), track_time);
+            if (on_frame_processed(rclcpp::Time(que.front()->header.stamp).seconds(), track_time)) {
+                break;
+            }
 
             // wait until the timestamp of the next frame
             if (!no_sleep && que.size() == 2) {
@@ -313,7 +357,9 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
             }
             const auto tp_2 = std::chrono::steady_clock::now();
             track_time = std::chrono::duration_cast<std::chrono::duration<double>>(tp_2 - tp_1).count();
-            log_progress_if_needed(rclcpp::Time(que.front()->header.stamp).seconds(), track_time);
+            if (on_frame_processed(rclcpp::Time(que.front()->header.stamp).seconds(), track_time)) {
+                break;
+            }
 
             // wait until the timestamp of the next frame
             if (!no_sleep && que.size() == 2) {
@@ -360,7 +406,9 @@ void tracking(const std::shared_ptr<stella_vslam_ros::system>& slam_ros,
             }
             const auto tp_2 = std::chrono::steady_clock::now();
             track_time = std::chrono::duration_cast<std::chrono::duration<double>>(tp_2 - tp_1).count();
-            log_progress_if_needed(rclcpp::Time(que.front()->header.stamp).seconds(), track_time);
+            if (on_frame_processed(rclcpp::Time(que.front()->header.stamp).seconds(), track_time)) {
+                break;
+            }
 
             // wait until the timestamp of the next frame
             if (!no_sleep && que.size() == 2) {
@@ -447,6 +495,8 @@ int main(int argc, char* argv[]) {
     auto duration = op.add<popl::Value<double>>("", "duration", "duration in seconds from start-offset (<0: full bag)", -1.0);
     auto frame_skip = op.add<popl::Value<unsigned int>>("", "frame-skip", "process every N-th frame (monocular)", 1);
     auto progress_interval = op.add<popl::Value<unsigned int>>("", "progress-interval", "log status every N processed frames (0: disabled)", 0);
+    auto max_lost_sec = op.add<popl::Value<double>>("", "max-lost-sec", "abort early if continuously lost for this many seconds (<=0: disabled)", -1.0);
+    auto checkpoint_interval = op.add<popl::Value<unsigned int>>("", "checkpoint-interval", "save intermediate map checkpoint every N processed frames (0: disabled)", 0);
     auto vocab_file_path = op.add<popl::Value<std::string>>("v", "vocab", "vocabulary file path");
     auto setting_file_path = op.add<popl::Value<std::string>>("c", "config", "setting file path");
     auto mask_img_path = op.add<popl::Value<std::string>>("", "mask", "mask image path", "");
@@ -604,6 +654,8 @@ int main(int argc, char* argv[]) {
         duration->value(),
         frame_skip->value(),
         progress_interval->value(),
+        max_lost_sec->value(),
+        checkpoint_interval->value(),
         no_sleep->is_set(),
         viewer_string);
 
